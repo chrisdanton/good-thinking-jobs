@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { extractJobFromUrl, ExtractError } from "@/lib/extract-job";
 import { publishCuratedJob, findExistingByApplyUrl } from "@/lib/publish-curated";
 import { applyFlag } from "@/lib/apply-flag";
+import { tokenMatches, authFailureMessage, logAuthFailure, readShareFields } from "@/lib/share-auth";
 
 // POST/GET /api/share  { token, url, note? }
 //
@@ -26,41 +27,7 @@ import { applyFlag } from "@/lib/apply-flag";
 // one per extra person. Keeping them in separate env vars means a new person can
 // be added by editing SHARE_TOKENS alone, never touching the original token.
 
-function validTokens(): string[] {
-  const tokens: string[] = [];
-  const primary = (process.env.SHARE_TOKEN || "").trim();
-  if (primary) tokens.push(primary);
-  for (const t of (process.env.SHARE_TOKENS || "").split(",")) {
-    const trimmed = t.trim();
-    if (trimmed) tokens.push(trimmed);
-  }
-  return tokens;
-}
-
-// Compare without leaking length/prefix information through timing.
-function equalsConstantTime(expected: string, provided: string): boolean {
-  if (expected.length !== provided.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function tokenMatches(providedRaw: string): boolean {
-  // Both sides are trimmed. It's easy to store a secret with a trailing newline
-  // (piping it in with `echo` is enough to do it), and the resulting failure
-  // looks exactly like a wrong token with nothing in the logs to say otherwise.
-  const provided = (providedRaw || "").trim();
-  if (!provided) return false;
-  // Check against every valid token; matched stays true if any one matches, but
-  // we always walk the whole list so timing doesn't reveal which token hit.
-  let matched = false;
-  for (const expected of validTokens()) {
-    if (equalsConstantTime(expected, provided)) matched = true;
-  }
-  return matched;
-}
+// Token checking lives in @/lib/share-auth (shared with /api/flag).
 
 // The share sheet sometimes hands over a URL on its own and sometimes a blob of
 // text with the URL inside it ("Check out this job at Acme https://…"). Take the
@@ -71,7 +38,7 @@ function firstUrlIn(raw: string): string {
   return m[0].replace(/[.,;)\]]+$/, "");
 }
 
-async function handle(token: string, rawUrl: string, note: string) {
+async function handle(req: NextRequest, token: string, rawUrl: string, note: string) {
   if (!process.env.SHARE_TOKEN) {
     return NextResponse.json(
       { ok: false, message: "Sharing isn't set up yet — add a SHARE_TOKEN in Vercel." },
@@ -79,7 +46,8 @@ async function handle(token: string, rawUrl: string, note: string) {
     );
   }
   if (!tokenMatches(token)) {
-    return NextResponse.json({ ok: false, message: "Not authorized." }, { status: 401 });
+    logAuthFailure("share", req, token);
+    return NextResponse.json({ ok: false, message: authFailureMessage(token) }, { status: 401 });
   }
 
   // A note means "fix an existing job", not "post a new one".
@@ -129,17 +97,17 @@ async function handle(token: string, rawUrl: string, note: string) {
   });
 }
 
-export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({} as Record<string, unknown>));
-  return handle(
-    String(body.token || ""),
-    String(body.url || body.text || ""),
-    String(body.note || body.fix || "")
-  );
+// POST accepts JSON or a form body; GET (query params) lets it be tested by
+// pasting a link in a browser.
+async function fromRequest(req: NextRequest) {
+  const f = await readShareFields(req);
+  return handle(req, f.token || "", f.url || f.text || "", f.note || f.fix || "");
 }
 
-// Also allow GET so the whole thing can be tested by pasting a link in a browser.
+export async function POST(req: NextRequest) {
+  return fromRequest(req);
+}
+
 export async function GET(req: NextRequest) {
-  const p = req.nextUrl.searchParams;
-  return handle(p.get("token") || "", p.get("url") || "", p.get("note") || "");
+  return fromRequest(req);
 }

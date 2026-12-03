@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { applyFlag } from "@/lib/apply-flag";
+import { tokenMatches, authFailureMessage, logAuthFailure, readShareFields } from "@/lib/share-auth";
 
 // POST/GET /api/flag  { token, url, note }
 //
@@ -17,19 +18,7 @@ import { applyFlag } from "@/lib/apply-flag";
 
 export const dynamic = "force-dynamic";
 
-// Constant-time token check, matching /api/share.
-function tokenMatches(providedRaw: string): boolean {
-  const expected = (process.env.SHARE_TOKEN || "").trim();
-  const provided = (providedRaw || "").trim();
-  if (!expected || !provided || provided.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-async function handle(token: string, rawUrl: string, note: string) {
+async function handle(req: NextRequest, token: string, rawUrl: string, note: string) {
   if (!process.env.SHARE_TOKEN) {
     return NextResponse.json(
       { ok: false, message: "Flagging isn't set up yet — add a SHARE_TOKEN in Vercel." },
@@ -37,7 +26,8 @@ async function handle(token: string, rawUrl: string, note: string) {
     );
   }
   if (!tokenMatches(token)) {
-    return NextResponse.json({ ok: false, message: "Not authorized." }, { status: 401 });
+    logAuthFailure("flag", req, token);
+    return NextResponse.json({ ok: false, message: authFailureMessage(token) }, { status: 401 });
   }
 
   const result = await applyFlag(rawUrl, note);
@@ -47,17 +37,17 @@ async function handle(token: string, rawUrl: string, note: string) {
   );
 }
 
-export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({} as Record<string, unknown>));
-  return handle(
-    String(body.token || ""),
-    String(body.url || body.job || ""),
-    String(body.note || body.text || body.fix || "")
-  );
+// POST accepts JSON or a form body; GET (query params) lets a flag be fired by
+// pasting a link in a browser for testing.
+async function fromRequest(req: NextRequest) {
+  const f = await readShareFields(req);
+  return handle(req, f.token || "", f.url || f.job || "", f.note || f.text || f.fix || "");
 }
 
-// GET too, so a flag can be fired by pasting a link in a browser for testing.
+export async function POST(req: NextRequest) {
+  return fromRequest(req);
+}
+
 export async function GET(req: NextRequest) {
-  const p = req.nextUrl.searchParams;
-  return handle(p.get("token") || "", p.get("url") || "", p.get("note") || p.get("text") || "");
+  return fromRequest(req);
 }
